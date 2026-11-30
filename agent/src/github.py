@@ -20,9 +20,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_API_URL = "https://api.github.com"
 TIMEOUT_SECONDS = 20.0
 
-_PR_URL = re.compile(
-    r"^https?://(?:www\.)?github\.com/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:/.*)?$"
-)
+PUBLIC_WEB_HOSTS = ("github.com", "www.github.com")
 _HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 _NUM_WIDTH = 5
 MAX_FILE_PAGES = 40  # GitHub caps a PR at 3000 files (30 pages of 100)
@@ -70,14 +68,48 @@ TITLE_LIMIT = 120
 EXPLANATION_LIMIT = 1000
 
 
+def _web_hosts() -> tuple[str, ...]:
+    """Web hosts a PR URL may use: github.com, plus the host of a GitHub Enterprise ``GITHUB_API_URL``.
+
+    ``GITHUB_API_URL=https://ghe.example.com/api/v3`` therefore accepts
+    ``https://ghe.example.com/owner/repo/pull/1`` (the API client already supported GHE,
+    but URL parsing rejected everything that was not github.com).
+    """
+    hosts = list(PUBLIC_WEB_HOSTS)
+    api = (os.environ.get("GITHUB_API_URL") or "").strip().rstrip("/")
+    if api:
+        try:
+            netloc = urlsplit(api).netloc.split("@")[-1]
+        except ValueError:
+            netloc = ""
+        if netloc and netloc not in hosts:
+            hosts.append(netloc)
+    return tuple(hosts)
+
+
+def _host_re() -> str:
+    return "(?:" + "|".join(re.escape(h) for h in _web_hosts()) + ")"
+
+
+def pr_url_pattern() -> re.Pattern:
+    """Anchored pattern capturing ``(owner, repo, number)`` from a PR URL."""
+    return re.compile(rf"^https?://{_host_re()}/([^/\s]+)/([^/\s]+)/pull/(\d+)(?:/.*)?$")
+
+
+def pr_url_search_pattern() -> re.Pattern:
+    """Unanchored pattern for finding a PR URL inside free text."""
+    return re.compile(rf"https?://{_host_re()}/[^/\s]+/[^/\s]+/pull/\d+[^\s]*")
+
+
 def parse_pr_url(url: str) -> tuple[str, str, int]:
     """Return ``(owner, repo, number)`` from a GitHub pull-request URL."""
     cleaned = url.strip().split("#", 1)[0].split("?", 1)[0]
-    match = _PR_URL.match(cleaned)
+    match = pr_url_pattern().match(cleaned)
     if not match:
+        host = _web_hosts()[0]
         raise ValueError(
             f"Not a GitHub pull request URL: {url!r} "
-            "(expected https://github.com/<owner>/<repo>/pull/<number>)"
+            f"(expected https://{host}/<owner>/<repo>/pull/<number>)"
         )
     owner, repo, number = match.groups()
     return owner, repo, int(number)
@@ -347,24 +379,33 @@ def post_suggestion(
     path: str,
     line: int,
     body: str,
+    start_line: int | None = None,
     client: httpx.Client | None = None,
 ) -> str:
-    """Post a RIGHT-side review comment on ``path:line``; return its URL."""
+    """Post a RIGHT-side review comment on ``path:line``; return its URL.
+
+    With ``start_line`` (below ``line``) the comment anchors to a multi-line range, which
+    is what makes a multi-line ```suggestion block apply to the whole span.
+    """
     if not os.environ.get("GITHUB_TOKEN"):
         raise GitHubError("GITHUB_TOKEN is required to post review comments.", 401)
+    payload: dict[str, object] = {
+        "body": body,
+        "commit_id": commit_id,
+        "path": path,
+        "line": line,
+        "side": "RIGHT",
+    }
+    if start_line is not None and start_line < line:
+        payload["start_line"] = start_line
+        payload["start_side"] = "RIGHT"
     own_client = client is None
     client = client or httpx.Client(timeout=TIMEOUT_SECONDS)
     try:
         resp = client.post(
             f"{_base_url()}/repos/{owner}/{repo}/pulls/{number}/comments",
             headers=_headers(),
-            json={
-                "body": body,
-                "commit_id": commit_id,
-                "path": path,
-                "line": line,
-                "side": "RIGHT",
-            },
+            json=payload,
         )
     except httpx.HTTPError as exc:
         raise GitHubError(f"Could not reach GitHub: {exc}") from exc

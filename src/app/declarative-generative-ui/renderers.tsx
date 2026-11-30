@@ -189,6 +189,17 @@ function FindingBody({
   children?: React.ReactNode;
 }) {
   const sev = SEVERITY_STYLE[props.severity] ?? SEVERITY_STYLE.low;
+  const line = Number(props.line);
+  const startLine =
+    typeof props.startLine === "number" && props.startLine > 0
+      ? props.startLine
+      : null;
+  const where =
+    startLine !== null && startLine < line
+      ? `${props.file}:${startLine}–${line}`
+      : `${props.file}:${props.line}`;
+  const confidence =
+    typeof props.confidence === "number" ? props.confidence : null;
   return (
     <div
       style={{
@@ -217,6 +228,14 @@ function FindingBody({
           {String(props.severity ?? "").toUpperCase()}
         </span>
         <span style={pillStyle("var(--muted)", c.cardFg)}>{props.category}</span>
+        {confidence !== null && confidence < 0.999 && (
+          <span
+            style={pillStyle("var(--muted)", c.muted)}
+            title="How sure the reviewer is that this is a real issue"
+          >
+            {Math.round(confidence * 100)}% conf.
+          </span>
+        )}
         <span style={{ flex: 1 }} />
         <span style={pillStyle(statusStyle.bg, statusStyle.color)}>
           {statusLabel}
@@ -224,7 +243,7 @@ function FindingBody({
       </div>
       <div style={{ fontSize: "0.95rem", fontWeight: 600 }}>{props.title}</div>
       <div style={{ fontFamily: MONO, fontSize: "0.75rem", color: c.muted }}>
-        {props.file}:{props.line}
+        {where}
       </div>
       <div style={{ fontSize: "0.85rem", lineHeight: 1.5 }}>
         {props.explanation}

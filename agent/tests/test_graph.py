@@ -33,9 +33,10 @@ def PRF(name, lines, annotated=""):
     return github.PRFile(filename=name, status="modified", patch="", annotated=annotated, valid_lines=lines)
 
 
-def RF(file="a.py", line=3, suggestion=None, severity="medium", title="T"):
+def RF(file="a.py", line=3, suggestion=None, severity="medium", title="T", confidence=0.7, start_line=None):
     return ReviewerFinding(
-        severity=severity, title=title, explanation="Because.", file=file, line=line, suggestion=suggestion
+        severity=severity, title=title, explanation="Because.", file=file, line=line, suggestion=suggestion,
+        confidence=confidence, suggestion_start_line=start_line,
     )
 
 
@@ -199,6 +200,26 @@ async def test_apply_fix_posts_suggestion(monkeypatch):
     out2 = await graph.ainvoke({"messages": _action_msgs(_act("apply_fix", f["id"]))}, cfg("a1"))
     assert len(calls) == 1
     assert any("already applied" in getattr(m, "content", "") for m in out2["messages"])
+
+
+async def test_apply_fix_posts_multiline_suggestion(monkeypatch):
+    outputs = {"correctness": ReviewerOutput(findings=[RF(line=4, start_line=3, suggestion="guard()\nrun()")]),
+               "security": ReviewerOutput(), "tests": ReviewerOutput()}
+    out, *_ = await _run(
+        monkeypatch, "ml1", [PRF("a.py", {3, 4, 5}, "   3+run()\n   4+more()\n   5+end")], outputs=outputs)
+    f = out["findings"][0]
+    assert f["start_line"] == 3 and f["suggestion"] == "guard()\nrun()"
+    calls = []
+
+    def fake_post(owner, repo, number, **kw):
+        calls.append(kw)
+        return "https://example/c/1"
+
+    monkeypatch.setattr(github, "post_suggestion", fake_post)
+    out = await _do("ml1", "apply_fix", f["id"])
+    assert calls[0]["start_line"] == 3 and calls[0]["line"] == 4
+    assert "```suggestion\nguard()\nrun()\n```" in calls[0]["body"]
+    assert any("Posted suggestion on a.py:3-4" in getattr(m, "content", "") for m in out["messages"])
 
 
 async def test_apply_fix_without_suggestion(monkeypatch):
@@ -464,6 +485,100 @@ def test_path_normalization():
     assert {f["file"] for f in fs} == {"src/a.py"}
     # a real file literally named a/x.py wins over stripping
     assert nodes.validate_findings([RF(file="a/x.py")], [_vf("a/x.py", {3})], "correctness", "s")[0]["file"] == "a/x.py"
+
+
+def test_multiline_suggestion_validated():
+    files = [_vf("a.py", {1, 2, 3, 4, 5}, "   1+a\n   2+b\n   3+c\n   4+d\n   5+e")]
+    ok = nodes.validate_findings([RF(line=5, start_line=3, suggestion="x\ny\nz")], files, "correctness", "s")
+    assert ok[0]["start_line"] == 3 and ok[0]["suggestion"] == "x\ny\nz"
+    # replacing a span with one line is legitimate
+    one = nodes.validate_findings([RF(line=4, start_line=3, suggestion="only()")], files, "correctness", "s")
+    assert one[0]["start_line"] == 3 and one[0]["suggestion"] == "only()"
+
+    # a gap (line 4 is not commentable) invalidates the range
+    gap = nodes.validate_findings([RF(line=5, start_line=3, suggestion="x\ny")], [_vf("a.py", {3, 5})],
+                                  "correctness", "s")
+    assert gap[0]["start_line"] is None and gap[0]["suggestion"] is None
+    # start must be strictly before line
+    same = nodes.validate_findings([RF(line=4, start_line=4, suggestion="x\ny")], files, "correctness", "s")
+    assert same[0]["suggestion"] is None
+    # spans longer than MAX_SUGGESTION_LINES degrade to "no suggestion"
+    big = [_vf("a.py", set(range(1, 20)))]
+    longspan = nodes.validate_findings(
+        [RF(line=15, start_line=1, suggestion="x")], big, "correctness", "s")
+    assert longspan[0]["suggestion"] is None
+
+
+def test_span_noop_suggestion_cleared():
+    files = [_vf("a.py", {3, 4}, "   3+a\n   4+b")]
+    fs = nodes.validate_findings([RF(line=4, start_line=3, suggestion="a\nb")], files, "correctness", "s")
+    assert fs[0]["suggestion"] is None and fs[0]["start_line"] is None
+
+
+def test_confidence_floor_and_clamp(clean_env):
+    clean_env.setenv("REVIEW_MIN_CONFIDENCE", "0.6")
+    files = [_vf("a.py", {3, 4, 5})]
+    fs = nodes.validate_findings([
+        RF(line=3, title="sure", confidence=0.9),
+        RF(line=4, title="unsure", confidence=0.5),   # below the floor -> dropped
+        RF(line=5, title="wild", confidence=5),       # clamped to 1.0, kept
+    ], files, "correctness", "s")
+    assert [f["title"] for f in fs] == ["sure", "wild"]
+    assert fs[0]["confidence"] == 0.9 and fs[1]["confidence"] == 1.0
+    assert nodes.min_confidence() == 0.6
+
+
+def test_confidence_clamping_never_crashes():
+    # bad model output is clamped, never fatal
+    assert nodes._clamp_confidence(None) == 0.7
+    assert nodes._clamp_confidence("nope") == 0.7
+    assert nodes._clamp_confidence(-3) == 0.0
+    assert nodes._clamp_confidence(7) == 1.0
+    assert nodes._clamp_confidence(float("nan")) == 0.7
+    # findings built without a confidence still carry the model default
+    fs = nodes.validate_findings([RF(line=3)], [_vf("a.py", {3})], "correctness", "s")
+    assert fs[0]["confidence"] == 0.7
+
+
+def test_rank_findings_orders_by_severity_then_confidence():
+    def f(i, sev, conf, cat="correctness", line=1):
+        return {"id": i, "severity": sev, "confidence": conf, "category": cat, "file": "a.py", "line": line}
+
+    ranked = nodes.rank_findings([
+        f("low", "low", 0.99), f("med-hi", "medium", 0.95), f("high-lo", "high", 0.5), f("med-lo", "medium", 0.6),
+    ])
+    assert [x["id"] for x in ranked] == ["high-lo", "med-hi", "med-lo", "low"]
+
+
+def test_dedupe_near_duplicate_titles():
+    def f(i, line, title, cat="correctness", sev="medium", file="a.py"):
+        return {"id": i, "file": file, "line": line, "title": title, "category": cat, "severity": sev}
+
+    kept = nodes.dedupe_findings([
+        f("a", 3, "Unclosed database connection leaks a handle", "correctness"),
+        f("b", 4, "Unclosed database connection leaks a file handle", "security"),
+        f("c", 5, "Off-by-one in the pagination loop"),
+    ])
+    # a/b are the same issue one line apart -> higher-ranked (security) survives; c is distinct
+    assert [x["id"] for x in kept] == ["b", "c"]
+
+    # adjacent but unrelated titles are both kept
+    kept2 = nodes.dedupe_findings([f("x", 3, "Missing null check"), f("y", 4, "SQL injection in query builder")])
+    assert [x["id"] for x in kept2] == ["x", "y"]
+
+
+def test_review_ops_ranked_by_confidence():
+    base = {"file": "a.py", "line": 1, "explanation": "e", "suggestion": None, "category": "correctness"}
+    state = {
+        "pr": {"owner": "o", "repo": "r", "number": 3, "title": "T"},
+        "findings": [
+            {**base, "id": "lo", "severity": "medium", "confidence": 0.4, "title": "L", "status": "open"},
+            {**base, "id": "hi", "severity": "medium", "confidence": 0.95, "title": "H", "status": "open"},
+        ],
+    }
+    data = next(op["updateDataModel"]["value"] for op in nodes.build_review_ops(state) if "updateDataModel" in op)
+    assert [f["id"] for f in data["findings"]] == ["hi", "lo"]
+    assert data["findings"][0]["confidence"] == 0.95 and data["findings"][0]["start_line"] == 0
 
 
 def test_dedupe_and_verdict():
@@ -810,7 +925,7 @@ from src import model as model_mod
 _REAL_REVIEWER_MODEL = nodes._reviewer_model  # the autouse fixture replaces nodes._reviewer_model
 
 _ENVS = ("COPILOTKIT_AGENT_MODEL", "REVIEWER_MODEL", "LINT_MODEL", "SECURITY_MODEL",
-         "TESTS_MODEL", "CORRECTNESS_MODEL", "REGRESSION_MODEL", "MODEL_PRICES", "REVIEW_IGNORE", "SUMMARY_MODEL", "CHAT_MODEL", "REVIEWER_BUDGET_SECONDS", "SUMMARY_BUDGET_SECONDS")
+         "TESTS_MODEL", "CORRECTNESS_MODEL", "REGRESSION_MODEL", "MODEL_PRICES", "REVIEW_IGNORE", "SUMMARY_MODEL", "CHAT_MODEL", "REVIEWER_BUDGET_SECONDS", "SUMMARY_BUDGET_SECONDS", "REVIEW_MIN_CONFIDENCE")
 
 
 @pytest.fixture

@@ -127,15 +127,21 @@ export const demonstrationCatalogDefinitions = {
 
   FindingCard: {
     description:
-      "A code-review finding card: severity, category, title, explanation, file:line, optional suggested fix, status, and Apply fix / Dismiss buttons. Use as a template item over a findings list.",
+      "A code-review finding card: severity, category, confidence, title, explanation, file:line, optional suggested fix, status, and Apply fix / Dismiss buttons. Use as a template item over a findings list.",
     props: z.object({
       findingId: DynString.describe("Unique finding id; resets button state."),
       severity: DynString.describe("high | medium | low"),
       category: DynString.describe("security | tests | correctness"),
+      confidence: DynNumber.optional().describe(
+        "Reviewer confidence 0..1; shown as a percentage pill when below 1.",
+      ),
       title: DynString,
       explanation: DynString,
       file: DynString,
       line: DynNumber,
+      startLine: DynNumber.optional().describe(
+        "First line of a multi-line finding/suggestion; 0 when the finding is single-line.",
+      ),
       suggestion: DynString.optional().describe(
         "Suggested replacement code; empty hides Apply fix.",
       ),
@@ -169,6 +175,9 @@ export const demonstrationCatalogDefinitions = {
       findingId: DynString,
       severity: DynString.describe("high | medium | low"),
       category: DynString.describe("security | tests | correctness"),
+      confidence: DynNumber.optional().describe(
+        "Reviewer confidence 0..1; shown as a percentage pill when below 1.",
+      ),
       title: DynString,
       explanation: DynString,
       file: DynString,

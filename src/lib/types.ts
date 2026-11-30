@@ -13,10 +13,14 @@ export type Finding = {
   id: string;
   category: FindingCategory;
   severity: Severity;
+  /** Reviewer confidence 0..1; used for ranking and the REVIEW_MIN_CONFIDENCE floor. */
+  confidence?: number;
   title: string;
   explanation: string;
   file: string;
   line: number;
+  /** First line of a multi-line suggestion; null/absent for a single-line fix. */
+  start_line?: number | null;
   suggestion?: string | null;
   status: FindingStatus;
   comment_url?: string;

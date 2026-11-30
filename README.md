@@ -56,9 +56,10 @@ Edit `.env`:
 | `COPILOTKIT_AGENT_MODEL` | Optional, `<provider>:<model>` (openai, anthropic, google, xai). Default `openai:gpt-5.4`. Set the matching provider key (`ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`) for non-OpenAI models. See Choosing models. |
 | `OPENAI_BASE_URL` | Optional. For an OpenAI-compatible endpoint use `openai:<its model id>` plus this URL. |
 | `GITHUB_TOKEN` | Fine-grained token with Pull requests read/write and Contents read. Needed for private repos and for Apply fix. Public PRs can be reviewed without it, but rate-limited. Can be put in `.env` or exported in the shell that starts `npm run dev`. |
-| `GITHUB_API_URL` | Optional GitHub API base (GitHub Enterprise). Default `https://api.github.com`. Note the PR URL parser only accepts `github.com` links. |
+| `GITHUB_API_URL` | Optional GitHub API base (GitHub Enterprise). Default `https://api.github.com`. For GHE, PR URLs on that host (e.g. `https://ghe.example.com/o/r/pull/1`) are accepted too. |
 | `REVIEW_DISCUSSION` | Optional. Set `0`, `false` or `off` to stop fetching existing PR comments for the reviewers. Default on. `GITHUB_TOKEN` is needed to exclude resolved review threads. |
 | `REVIEW_DISCUSSION_MAX_CHARS` | Optional character budget for the PR discussion shown to reviewers. Default `12000`; invalid or non-positive values fall back to it. |
+| `REVIEW_MIN_CONFIDENCE` | Optional floor (0..1) below which a reviewer finding is dropped. Default `0.35`. Keep it low: confidence is also used to rank findings, so filtering should only remove obvious noise. |
 | `*_MODEL`, `*_BUDGET_SECONDS` | Per-step routing and time budgets; see Choosing models. |
 | `CPK_INTELLIGENCE_API_KEY` etc. | Optional (`INTELLIGENCE_API_URL`, `INTELLIGENCE_GATEWAY_WS_URL`, `COPILOTKIT_LICENSE_TOKEN`). Enables the CopilotKit Intelligence threads drawer. Without it, an in-memory runner is used. |
 
@@ -126,7 +127,7 @@ UI at http://localhost:3000, agent at http://localhost:8123. Startup prints warn
 2. Watch the graph panel (App mode) as the reviewers run; each LLM node shows its model.
 3. If there are high-severity findings, an approval form appears. Approve or reject each one, then submit. Rejected findings are excluded from the summary and cards.
 4. Read the summary (with a verdict: Approve, Approve with nits, or Request changes) and the finding cards.
-5. **Apply fix** posts a single-line GitHub ```` ```suggestion ```` review comment on the cited line of the PR head commit; findings without a suggestion show **Post comment**, which posts just the title and explanation.
+5. **Apply fix** posts a GitHub ```` ```suggestion ```` review comment — a single line, or a multi-line range when the reviewer proposed one (it is posted with `start_line`/`start_side`, so the suggestion applies to the whole span). Findings without a suggestion show **Post comment**, which posts just the title and explanation.
    - Idempotent: an already applied finding is not posted again. An in-flight guard blocks double clicks.
    - The result renders as a new compact card message (with a "View comment" link) rather than updating the original card.
    - Errors show on the card, e.g. 422 (PR changed since the review; re-run it) or 401/403 (token missing or lacks Pull requests write). The finding stays actionable.
@@ -149,8 +150,9 @@ Three reviewers run in parallel, each with its own rubric (`RUBRICS` in `agent/s
 - Lockfile contents are never sent, but the security reviewer gets a one-line stub per changed lockfile, e.g. `package-lock.json changed (+120/-34 lines) - content omitted; flag only if other changes suggest dependency risk`, using GitHub's additions/deletions.
 - Each reviewer gets only the files it needs (`agent/src/review/files.py`), which cuts input tokens versus sending the whole diff to all of them. Files are classified by path: tests (`test_*.py`, `*_test.py`, `*.test.ts(x)`, `*.spec.ts(x)`, `tests/`, `test/`, `__tests__/`), docs (`.md`, `.rst`, `.txt`, `docs/`), config (yaml, toml, json, ini, `requirements*.txt`, `constraints*.txt`, `.env*`, Dockerfile, Makefile, `.github/`), everything else is source. security sees source, test, config and docs; tests sees source, test and config (config such as `pytest.ini`, `tox.ini`, `package.json` and CI workflows changes how tests run, and is small); correctness sees source, test and config. Docs are only seen by security. Files outside a reviewer's slice are listed by name (up to 10) without content as "not in your scope". A reviewer with nothing in its slice makes no LLM call. Findings that cite a file outside the reviewer's slice are dropped.
 - Each file's patch is annotated with new-file line numbers (added `12+text`, context ` 375 text`, removed lines unnumbered). Only added and context lines are commentable.
-- `validate_findings` keeps at most 8 findings per reviewer and requires a commentable line. A cited line within 2 lines of a commentable one is snapped to it (and the suggestion cleared); farther lines are dropped. Findings for unknown files are dropped, paths are normalized (`./`, `a/`, `b/`), and multi-line or no-op suggestions are cleared.
-- `dedupe_findings` keeps one finding per `file:line`: highest severity wins, ties go to security > correctness > tests.
+- `validate_findings` keeps at most 8 findings per reviewer, drops any whose model-reported confidence is below `REVIEW_MIN_CONFIDENCE` (default 0.35), and requires a commentable line. A cited line within 2 lines of a commentable one is snapped to it (and the suggestion cleared); farther lines are dropped. Findings for unknown files are dropped and paths are normalized (`./`, `a/`, `b/`). Suggestions are validated against the diff: a one-line suggestion must be a single line, a multi-line one must cover a contiguous commentable range of at most 12 lines (`suggestion_start_line..line`), and a suggestion identical to the current code is cleared.
+- Findings are ranked in code (`rank_findings`): severity, then confidence, then category (security > correctness > tests), then file and line. The review cards, the summary and the approval form all use that order, so the most important finding is first no matter which reviewer returned first.
+- `dedupe_findings` collapses overlapping findings: same `file:line` (highest rank wins), and same file within 2 lines with overlapping titles (token overlap ≥ 50%) — this is how the same issue reported by two reviewers becomes one card.
 - Any open high-severity finding pauses the graph with an approval interrupt (`approval_gate`).
 - The verdict is computed in code (`verdict_for`), not by the LLM: any high is **Request changes**; otherwise any finding is **Approve with nits**; no findings is **Approve**. The summary LLM only writes the supporting bullets.
 - Diff size caps (`agent/src/github.py`): patches over 20,000 chars are omitted per file, total patch text is capped at 60,000 chars (later files omitted, PR marked truncated), and at most 40 pages of 100 files are fetched. Omitted files are not reviewed.
@@ -206,7 +208,8 @@ npm run build                    # stop the dev server first; build writes .next
 - Reviews vary from run to run because they come from LLMs.
 - The correctness reviewer sees only the diff, not callers elsewhere in the repo.
 - Diffs are capped (20,000 chars per file, 60,000 total); files beyond that are not reviewed.
-- Suggestions are single-line replacements.
+- Confidence is the model's self-report, not a calibrated probability. It is used for ranking and the floor only.
+- Suggestions are capped at a 12-line contiguous range; a fix that needs a bigger rewrite is posted as a plain comment instead.
 - After Apply fix or Dismiss, the result re-renders as a new compact card rather than updating the card in place.
 - Chat messages typed while the approval form is open are ignored.
 - The agent server binds `0.0.0.0` (reachable on your LAN) with reload on; change the host in `agent/main.py` for anything beyond local dev.

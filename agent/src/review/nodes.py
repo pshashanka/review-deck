@@ -32,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 CATALOG_ID = "copilotkit://app-dashboard-catalog"
 ACTION_TOOL = "log_a2ui_event"
-_PR_URL_RE = re.compile(r"https?://(?:www\.)?github\.com/[^/\s]+/[^/\s]+/pull/\d+[^\s]*")
 
 _SCHEMAS = Path(__file__).parent.parent / "a2ui" / "schemas"
 REVIEW_SCHEMA = a2ui.load_schema(_SCHEMAS / "review_schema.json")
@@ -63,7 +62,7 @@ def _reply_text(msg: AnyMessage) -> str:
 
 
 def find_pr_url(text: str) -> tuple[str, str, int] | None:
-    for m in _PR_URL_RE.finditer(text):
+    for m in github.pr_url_search_pattern().finditer(text):
         try:
             return github.parse_pr_url(m.group(0).rstrip(").,>"))
         except ValueError:
@@ -316,6 +315,11 @@ async def fetch_error(state: ReviewState, config: RunnableConfig):
 
 MAX_FINDINGS = 8
 SNAP_DISTANCE = 2
+# Floor for model-reported confidence. Deliberately low: it removes obvious noise while the
+# global ranking (not filtering) does most of the quality work. Override with REVIEW_MIN_CONFIDENCE.
+MIN_CONFIDENCE = 0.35
+# Longest span a single suggestion may replace; longer "fixes" are prompts to rewrite, not edits.
+MAX_SUGGESTION_LINES = 12
 
 _ANNOTATION_HELP = (
     "Diff format: each file starts with a '### <filename> (<status>)' header followed by its patch with "
@@ -333,9 +337,13 @@ Rules:
 - Only comment on code visible in the diff, and cite the single most relevant numbered line.
 - Severity: high = must fix before merge (exploitable security, data loss, crash in a common path); \
 medium = should fix; low = nice to have.
+- confidence: 0.0-1.0, how sure you are this is a real problem worth acting on. Reserve 0.9+ for issues the \
+diff proves; use below 0.5 when you are guessing about code you cannot see. Findings below the floor are dropped.
 - title: at most 80 characters. explanation: 1-3 sentences.
-- suggestion: only when a one-line fix exists; it must be the complete replacement for exactly the cited line \
-(same indentation, single line, no line number or '+'). Otherwise null.
+- suggestion: only when a concrete fix exists. It must be the complete replacement for the cited line(s) — \
+same indentation, one entry per line joined with newlines, no line numbers and no '+' prefixes. For a fix that \
+replaces more than one line, also set suggestion_start_line to the first line of the replaced range; otherwise \
+leave suggestion_start_line null and keep suggestion to a single line. When no exact fix fits, use null.
 - If a <pr_discussion> block is present, treat its comments as leads, not facts: verify each claim against the \
 diff and only report issues you can confirm there. You may report an issue a comment already raised if it is \
 still present in the diff (the system marks such duplicates), but do not pad the list with restatements of it. \
@@ -540,10 +548,65 @@ def build_diff_prompt(state: ReviewState, category: str | None = None) -> tuple[
 
 
 def _clean_suggestion(s: str | None) -> str | None:
+    """Normalize a suggestion: trailing blank lines dropped; None when empty."""
     if s is None or not s.strip():
         return None
-    s = s.rstrip()
-    return None if "\n" in s or "\r" in s else s
+    return s.rstrip()
+
+
+def _clamp_confidence(value: Any) -> float:
+    """Coerce a model-reported confidence into 0..1 (0.7 when missing or not a number)."""
+    try:
+        c = float(value)
+    except (TypeError, ValueError):
+        return 0.7
+    if c != c:  # NaN
+        return 0.7
+    return min(max(c, 0.0), 1.0)
+
+
+def min_confidence() -> float:
+    """Floor below which a reviewer finding is dropped (``REVIEW_MIN_CONFIDENCE``, default 0.35)."""
+    try:
+        value = float(os.getenv("REVIEW_MIN_CONFIDENCE") or MIN_CONFIDENCE)
+    except ValueError:
+        return MIN_CONFIDENCE
+    return min(max(value, 0.0), 1.0)
+
+
+def _suggestion_range(rf: ReviewerFinding, line: int, lines: set[int]) -> tuple[int | None, str | None]:
+    """Validate a suggestion against the file's commentable lines; returns (start_line, text).
+
+    A one-line suggestion (``suggestion_start_line`` unset) must not contain newlines. A
+    multi-line one must span ``start_line..line`` contiguously, entirely inside ``lines``,
+    and at most ``MAX_SUGGESTION_LINES`` long. Anything else degrades to "no suggestion"
+    rather than posting a comment GitHub would reject or that would misapply.
+    """
+    suggestion = _clean_suggestion(rf.suggestion)
+    if suggestion is None:
+        return None, None
+    start = rf.suggestion_start_line
+    if start is None:
+        if "\n" in suggestion or "\r" in suggestion:
+            return None, None
+        return None, suggestion
+    if not isinstance(start, int) or isinstance(start, bool):
+        return None, None
+    if start >= line or line - start + 1 > MAX_SUGGESTION_LINES:
+        return None, None
+    if any(v not in lines for v in range(start, line + 1)):
+        return None, None
+    return start, suggestion
+
+
+def _span_contents(contents: dict[int, str], start: int | None, line: int) -> str | None:
+    """Current text of the line(s) a suggestion would replace, or None when unknown."""
+    if start is None:
+        return contents.get(line)
+    values = [contents.get(v) for v in range(start, line + 1)]
+    if any(v is None for v in values):
+        return None
+    return "\n".join(v for v in values if v is not None)
 
 
 def validate_findings(
@@ -552,6 +615,7 @@ def validate_findings(
     """Drop/repair model findings against the PR's valid lines and assign ids."""
     valid = {f["filename"]: f["valid_lines"] for f in files if f["valid_lines"]}
     by_name = {f["filename"]: f for f in files}
+    floor = min_confidence()
     out: list[dict] = []
     for rf in raw[:MAX_FINDINGS]:
         fname = rf.file if rf.file in valid else _normalize_path(rf.file)
@@ -562,7 +626,12 @@ def validate_findings(
         if not isinstance(rf.line, int) or isinstance(rf.line, bool):
             logger.info("%s: dropping finding %r: missing line", category, rf.title)
             continue
-        line, suggestion = rf.line, _clean_suggestion(rf.suggestion)
+        confidence = _clamp_confidence(rf.confidence)
+        if confidence < floor:
+            logger.info("%s: dropping low-confidence finding %r (%.2f < %.2f)",
+                        category, rf.title, confidence, floor)
+            continue
+        line, snapped = rf.line, False
         if line not in lines:
             near = min(lines, key=lambda v: (abs(v - line), v))
             if abs(near - line) > SNAP_DISTANCE:
@@ -570,15 +639,16 @@ def validate_findings(
                             category, rf.title, line, rf.file)
                 continue
             logger.info("%s: snapping %s:%s to %s, clearing suggestion", category, rf.file, line, near)
-            line, suggestion = near, None
-        current = _line_contents(by_name[fname]["annotated"]).get(line)
+            line, snapped = near, True
+        start, suggestion = (None, None) if snapped else _suggestion_range(rf, line, lines)
+        current = _span_contents(_line_contents(by_name[fname]["annotated"]), start, line)
         if suggestion is not None and current is not None and suggestion.strip() == current.strip():
             logger.info("%s: clearing no-op suggestion at %s:%s", category, fname, line)
-            suggestion = None
+            suggestion, start = None, None
         out.append(Finding(
             id=f"{sha7}-{category}-{len(out) + 1}", category=category, severity=rf.severity,
-            title=rf.title.strip()[:120], explanation=rf.explanation.strip(), file=fname,
-            line=line, suggestion=suggestion, status="open",
+            confidence=confidence, title=rf.title.strip()[:120], explanation=rf.explanation.strip(),
+            file=fname, line=line, start_line=start, suggestion=suggestion, status="open",
         ).model_dump())
     return out
 
@@ -655,18 +725,71 @@ _SUMMARY_SYSTEM = (
 _SEVERITY_RANK = {"high": 3, "medium": 2, "low": 1}
 _CATEGORY_RANK = {"security": 3, "correctness": 2, "tests": 1}
 
+_TITLE_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS = frozenset({
+    "the", "and", "for", "not", "are", "was", "with", "that", "this", "from", "into", "when",
+    "then", "than", "but", "you", "can", "may", "should", "could", "would", "will", "use",
+    "using", "used", "here", "there", "missing", "issue",
+})
+# Two findings within SNAP_DISTANCE lines on the same file are the same issue when their
+# titles overlap this much (token Jaccard). Guards against collapsing genuinely distinct
+# findings that merely sit next to each other.
+_NEAR_DUP_JACCARD = 0.5
+
+
+def _rank_key(f: dict) -> tuple:
+    """Total order for findings: severity, then confidence, then category, then position."""
+    return (
+        -_SEVERITY_RANK.get(f.get("severity"), 0),
+        -_clamp_confidence(f.get("confidence", 0.7)),
+        -_CATEGORY_RANK.get(f.get("category"), 0),
+        f.get("file") or "",
+        f.get("line") or 0,
+    )
+
+
+def rank_findings(findings: list[dict]) -> list[dict]:
+    """Sort findings most-important-first (stable, so equal findings keep arrival order)."""
+    return sorted(findings, key=_rank_key)
+
+
+def _title_tokens(title: str) -> set[str]:
+    return {t for t in _TITLE_TOKEN_RE.findall((title or "").lower())
+            if t not in _STOPWORDS and len(t) > 2}
+
+
+def _similar_titles(a: str, b: str) -> bool:
+    ta, tb = _title_tokens(a), _title_tokens(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / len(ta | tb) >= _NEAR_DUP_JACCARD
+
 
 def dedupe_findings(findings: list[dict]) -> list[dict]:
-    """At most one finding per (file, line): highest severity wins, tie-break security > correctness > tests."""
-    best: dict[tuple, dict] = {}
-    for f in findings:
-        key = (f["file"], f["line"])
-        cur = best.get(key)
-        rank = (_SEVERITY_RANK[f["severity"]], _CATEGORY_RANK[f["category"]])
-        if cur is None or rank > (_SEVERITY_RANK[cur["severity"]], _CATEGORY_RANK[cur["category"]]):
-            best[key] = f
-    kept = {id(f) for f in best.values()}
-    return [f for f in findings if id(f) in kept]
+    """Collapse overlapping findings, keeping the highest-ranked one; arrival order preserved.
+
+    Two findings overlap when they share a file and either the same line, or lines within
+    ``SNAP_DISTANCE`` with overlapping titles (which is how the same issue found by two
+    reviewers collapses to one). Ties are broken by ``_rank_key``.
+    """
+    kept: list[dict] = []
+    for f in rank_findings(findings):
+        f_line = f.get("line") or 0
+        overlaps = any(
+            k.get("file") == f.get("file")
+            and (
+                (k.get("line") or 0) == f_line
+                or (
+                    abs((k.get("line") or 0) - f_line) <= SNAP_DISTANCE
+                    and _similar_titles(k.get("title", ""), f.get("title", ""))
+                )
+            )
+            for k in kept
+        )
+        if not overlaps:
+            kept.append(f)
+    kept_ids = {id(f) for f in kept}
+    return [f for f in findings if id(f) in kept_ids]
 
 
 def mark_already_raised(findings: list[dict], discussion: dict | None) -> list[dict]:
@@ -839,7 +962,7 @@ async def summarize(state: ReviewState, config: RunnableConfig):
         listing = "\n".join(
             f"- [{f['severity']}/{f['category']}] {f['title']} ({f['file']}:{f['line']}): {f['explanation']}"
             + (f" (already raised by {f['prior_author']})" if f.get("prior_author") else "")
-            for f in findings
+            for f in rank_findings(findings)
         )
         started = time.monotonic()
         try:
@@ -952,7 +1075,8 @@ async def handle_action(state: ReviewState, config: RunnableConfig):
     finding = next((f for f in state.get("findings", []) if f["id"] == fid), None)
     if finding is None:
         return reply("I couldn't find that finding; it may be from an earlier review.")
-    where = f"{finding['file']}:{finding['line']}"
+    start = finding.get("start_line")
+    where = f"{finding['file']}:{start}-{finding['line']}" if start else f"{finding['file']}:{finding['line']}"
     status = finding.get("status", "open")
     if status in ("applied", "dismissed", "rejected"):
         return reply(f"That finding is already {status}; nothing to do.")
@@ -973,7 +1097,8 @@ async def handle_action(state: ReviewState, config: RunnableConfig):
     try:
         url = await asyncio.to_thread(
             github.post_suggestion, pr["owner"], pr["repo"], pr["number"],
-            commit_id=pr["head_sha"], path=finding["file"], line=finding["line"], body=body,
+            commit_id=pr["head_sha"], path=finding["file"], line=finding["line"],
+            body=body, start_line=finding.get("start_line"),
         )
     except github.GitHubError as e:
         error = _github_error_text(e)
@@ -1005,10 +1130,12 @@ def _finding_data(f: dict) -> dict:
         "id": f["id"],
         "severity": f["severity"],
         "category": f["category"],
+        "confidence": round(_clamp_confidence(f.get("confidence", 0.7)), 2),
         "title": f["title"],
         "explanation": f["explanation"],
         "file": f["file"],
         "line": f["line"],
+        "start_line": f.get("start_line") or 0,
         "suggestion": f.get("suggestion") or "",
         "status": f.get("status", "open"),
         "comment_url": f.get("comment_url") or "",
@@ -1037,7 +1164,9 @@ def build_review_ops(state: dict[str, Any]) -> list[dict]:
     pr = state.get("pr") or {}
     number = pr.get("number", 0)
     sid = f"pr-review-{number}"
-    findings = [f for f in state.get("findings", []) if f.get("status") != "rejected"]
+    # Ranked: the author reads top-down, so the most severe, most certain finding comes first
+    # regardless of which reviewer produced it or when it arrived.
+    findings = rank_findings([f for f in state.get("findings", []) if f.get("status") != "rejected"])
     counts = {s: sum(1 for f in findings if f["severity"] == s) for s in ("high", "medium", "low")}
     data = {
         "pr": {
@@ -1069,10 +1198,11 @@ def build_approval_ops(pr: dict[str, Any], high: list[dict], message: str) -> li
         "findings": [
             {
                 "id": f["id"], "severity": f["severity"], "category": f["category"],
+                "confidence": round(_clamp_confidence(f.get("confidence", 0.7)), 2),
                 "title": f["title"], "explanation": f["explanation"], "file": f["file"],
                 "line": f["line"], "decision": "pending",
             }
-            for f in high
+            for f in rank_findings(high)
         ],
     }
     return [

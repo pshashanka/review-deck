@@ -227,6 +227,51 @@ def test_post_suggestion(monkeypatch):
     }
 
 
+def test_post_suggestion_multiline(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    captured = {}
+
+    def handler(req):
+        captured["body"] = json.loads(req.content)
+        return httpx.Response(201, json={"html_url": "https://github.com/o/r/pull/7#c2"})
+
+    post_suggestion(
+        "o", "r", 7, commit_id="abc", path="a.py", line=9, body="hi", start_line=5,
+        client=make_client(handler),
+    )
+    assert captured["body"] == {
+        "body": "hi", "commit_id": "abc", "path": "a.py", "line": 9, "side": "RIGHT",
+        "start_line": 5, "start_side": "RIGHT",
+    }
+
+
+def test_post_suggestion_ignores_non_prefix_start_line(monkeypatch):
+    """A start_line at/after the anchor would be an invalid range: omit it rather than fail."""
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    captured = {}
+
+    def handler(req):
+        captured["body"] = json.loads(req.content)
+        return httpx.Response(201, json={"html_url": "https://github.com/o/r/pull/7#c3"})
+
+    post_suggestion(
+        "o", "r", 7, commit_id="abc", path="a.py", line=9, body="hi", start_line=9,
+        client=make_client(handler),
+    )
+    assert "start_line" not in captured["body"] and "start_side" not in captured["body"]
+
+
+def test_parse_pr_url_supports_github_enterprise(monkeypatch):
+    monkeypatch.setenv("GITHUB_API_URL", "https://ghe.example.com/api/v3")
+    assert parse_pr_url("https://ghe.example.com/o/r/pull/12") == ("o", "r", 12)
+    assert parse_pr_url("https://github.com/o/r/pull/12?diff=split") == ("o", "r", 12)
+    with pytest.raises(ValueError):
+        parse_pr_url("https://gitlab.com/o/r/pull/12")
+    monkeypatch.delenv("GITHUB_API_URL")
+    with pytest.raises(ValueError):
+        parse_pr_url("https://ghe.example.com/o/r/pull/12")
+
+
 def test_post_suggestion_requires_token():
     def handler(req):
         raise AssertionError("no request expected")

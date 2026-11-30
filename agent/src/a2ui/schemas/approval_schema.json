@@ -24,6 +24,7 @@
     "findingId": { "path": "id" },
     "severity": { "path": "severity" },
     "category": { "path": "category" },
+    "confidence": { "path": "confidence" },
     "title": { "path": "title" },
     "explanation": { "path": "explanation" },
     "file": { "path": "file" },
