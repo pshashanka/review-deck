@@ -60,6 +60,7 @@ Edit `.env`:
 | `REVIEW_DISCUSSION` | Optional. Set `0`, `false` or `off` to stop fetching existing PR comments for the reviewers. Default on. `GITHUB_TOKEN` is needed to exclude resolved review threads. |
 | `REVIEW_DISCUSSION_MAX_CHARS` | Optional character budget for the PR discussion shown to reviewers. Default `12000`; invalid or non-positive values fall back to it. |
 | `REVIEW_MIN_CONFIDENCE` | Optional floor (0..1) below which a reviewer finding is dropped. Default `0.35`. Keep it low: confidence is also used to rank findings, so filtering should only remove obvious noise. |
+| `LANGGRAPH_CHECKPOINT_DB` | Optional SQLite database path for persistent checkpoints (threads, approvals, posted-comment status). Default `agent/.checkpoints/checkpoints.db`; use `:memory:` for the old in-memory behavior. Relative paths (and `~`) resolve against the repository root. |
 | `*_MODEL`, `*_BUDGET_SECONDS` | Per-step routing and time budgets; see Choosing models. |
 | `CPK_INTELLIGENCE_API_KEY` etc. | Optional (`INTELLIGENCE_API_URL`, `INTELLIGENCE_GATEWAY_WS_URL`, `COPILOTKIT_LICENSE_TOKEN`). Enables the CopilotKit Intelligence threads drawer. Without it, an in-memory runner is used. |
 
@@ -171,7 +172,7 @@ Three reviewers run in parallel, each with its own rubric (`RUBRICS` in `agent/s
 | --- | --- |
 | `agent/main.py` | FastAPI app: `/health`, AG-UI endpoint at `/`; loads `.env`; uvicorn on `PORT` (default 8123), binds `0.0.0.0` with reload |
 | `agent/src/endpoint.py` | Cancellable AG-UI endpoint: cancels the run task when the client disconnects |
-| `agent/src/agent.py` | LangGraph definition (nodes, edges, `MemorySaver`) |
+| `agent/src/agent.py` | LangGraph definition (nodes, edges, SQLite checkpointer with `MemorySaver` fallback) |
 | `agent/src/review/nodes.py` | Nodes, router, `RUBRICS`, validation, dedupe, verdict, approval gate, `handle_action`, `render_review` tool |
 | `agent/src/review/state.py`, `models.py` | Graph state and merge reducers; Pydantic finding models |
 | `agent/src/github.py` | GitHub client: PR fetch, PR discussion fetch, diff annotation, comment posting, sanitization |
@@ -204,7 +205,9 @@ npm run build                    # stop the dev server first; build writes .next
 
 ## Known limitations
 
-- State is checkpointed in a single in-memory `MemorySaver`. Restarting the agent loses threads and pending approvals.
+- State is checkpointed in SQLite (`agent/.checkpoints/checkpoints.db` by default, override with `LANGGRAPH_CHECKPOINT_DB`), so threads, pending approvals and posted-comment status survive agent restarts. The database is per machine and not shared across hosts.
+- The checkpoint database grows with every run and is never pruned; delete the file (with the agent stopped) to reset all state.
+- If the agent is restarted in the brief window after GitHub accepts a comment but before the finding's `applied` status is checkpointed, the finding appears `open` again and clicking Apply fix can post a duplicate comment.
 - Reviews vary from run to run because they come from LLMs.
 - The correctness reviewer sees only the diff, not callers elsewhere in the repo.
 - Diffs are capped (20,000 chars per file, 60,000 total); files beyond that are not reviewed.
